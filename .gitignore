@@ -28,6 +28,7 @@ docs/doxygen/
 *.map
 *.dump
 out.txt
+logs_*/
 *.sln
 *.vcxproj
 *.vcxproj.user

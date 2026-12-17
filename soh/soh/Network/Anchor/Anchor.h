@@ -79,14 +79,23 @@ typedef struct {
     Vec3f lastBroadcastPos;
     Vec3s lastBroadcastRot;
     u32 remoteUpdateFrame; // gameplayFrames when a remote ACTOR_STATE was last applied
+    s16 spawnParams;       // params before actor init, since actors like En_Sw mutate them during init
+    bool spawnedAtRuntime; // false for actors spawned by the scene/room actor entry list
+    u32 lastBroadcastActorState;
+    Vec3f lastBroadcastScale;
+    u8 lastBroadcastHealth;
+    Vec3s lastBroadcastShapeRot;
+    // Storage backing acHitInfo while a replicated hit is waiting for the victim's next update.
+    ColliderInfo replicatedHitInfo;
 } AnchorActorSyncData;
 
 // Per-actor-id config for which actor lifecycle events get replicated via ACTOR_STATE packets.
 // Despawn is always broadcast for any actor that has AnchorActorSyncData registered.
 typedef struct {
     s16 actorId;
-    bool broadcastPos;   // Broadcast pos/rot changes (e.g. push blocks being moved)
-    bool broadcastSpawn; // Broadcast initial state when spawned at runtime (e.g. item drops)
+    bool broadcastPos;     // Broadcast pos/rot changes (e.g. push blocks being moved)
+    bool broadcastSpawn;   // Broadcast initial state when spawned at runtime (e.g. item drops)
+    bool useRoomAuthority; // Only the room broadcaster simulates and streams pos/rot
 } AnchorSyncedActorConfig;
 
 class Anchor : public Network {
@@ -112,6 +121,7 @@ class Anchor : public Network {
     void SetDummyPlayerClientId(const Actor* actor, uint32_t clientId);
 
     void HandlePacket_AllClientState(nlohmann::json payload);
+    void HandlePacket_ActorHit(nlohmann::json payload);
     void HandlePacket_ActorState(nlohmann::json payload);
     void HandlePacket_ConsumeAdultTradeItem(nlohmann::json payload);
     void HandlePacket_DamagePlayer(nlohmann::json payload);
@@ -140,6 +150,7 @@ class Anchor : public Network {
     inline static const std::string clientVersion = (char*)gGitCommitHash;
 
     // Packet types //
+    inline static const std::string ACTOR_HIT = "ACTOR_HIT";
     inline static const std::string ACTOR_STATE = "ACTOR_STATE";
     inline static const std::string ALL_CLIENT_STATE = "ALL_CLIENT_STATE";
     inline static const std::string DAMAGE_PLAYER = "DAMAGE_PLAYER";
@@ -166,6 +177,14 @@ class Anchor : public Network {
 
     static Anchor* Instance;
     static const AnchorSyncedActorConfig* GetSyncedActorConfig(s16 actorId);
+    static bool UsesActorSyncAuthority(const Actor* actor);
+    static bool SyncsActorCombatState(const Actor* actor);
+    static bool HasActorRuntimeState(const Actor* actor);
+    static bool ShouldRebroadcastActorRuntimeState(const Actor* actor);
+    static bool IsCombatActorRuntimeState(const Actor* actor, u32 state);
+    static u32 GetActorRuntimeState(const Actor* actor);
+    static Actor* FindSyncedActor(s16 actorId, s16 params, Vec3f spawnPos);
+    static s16 GetActorSpawnParams(Actor* actor);
     /**
      * Returns the clientId that should simulate and broadcast synced actor state for the
      * given room: the lowest clientId among clients that have been in the room for a bit
@@ -190,6 +209,7 @@ class Anchor : public Network {
     bool CanTeleportTo(uint32_t clientId);
     uint32_t GetDummyPlayerClientId(const Actor* actor);
 
+    void SendPacket_ActorHit(CollisionCheckHitEvent* hitEvent);
     void SendPacket_ActorState(Actor* actor, Vec3f spawnPos);
     void SendPacket_ActorDespawn(Actor* actor, Vec3f spawnPos);
     void SendPacket_ClearTeamState(std::string teamId);

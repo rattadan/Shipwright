@@ -33,6 +33,7 @@ extern "C" {
 #include "objects/gameplay_keep/gameplay_keep.h"
 extern PlayState* gPlayState;
 extern MapData* gMapData;
+extern int gMapLoading;
 void func_8086ED70(BgBombwall* bgBombwall, PlayState* play);
 void BgBreakwall_Wait(BgBreakwall* bgBreakwall, PlayState* play);
 void BgHakaZou_WaitForHit(BgHakaZou* bgHakaZou, PlayState* play);
@@ -55,6 +56,30 @@ float OTRGetDimensionFromRightEdge(float v);
 }
 
 static ObjectExtension::Register<AnchorActorSyncData> AnchorActorSyncDataRegister;
+
+static bool IsLocalPlayerAttack(Actor* attacker) {
+    Player* player = GET_PLAYER(gPlayState);
+
+    if (attacker == nullptr || player == nullptr) {
+        return false;
+    }
+
+    if (attacker == &player->actor || attacker == player->heldActor || attacker == player->boomerangActor) {
+        return true;
+    }
+
+    // Arrows, hookshots, bombs, bombchus, and most other player-owned actors are spawned
+    // as children. Walk a few parents instead of relying on one fixed ownership field.
+    Actor* parent = attacker->parent;
+    for (s32 depth = 0; parent != nullptr && depth < 8; depth++) {
+        if (parent == &player->actor) {
+            return true;
+        }
+        parent = parent->parent;
+    }
+
+    return false;
+}
 
 void Anchor::RegisterHooks() {
 
@@ -422,6 +447,22 @@ void Anchor::RegisterHooks() {
         }
     });
 
+    // Capture the wire identity of configured actors before their init function runs.
+    // En_Sw mutates params during init, so sending actor->params would make remote
+    // spawns decode as a different skulltula type.
+    COND_HOOK(ShouldActorInit, isConnected, [&](void* actorRef, bool*) {
+        Actor* actor = (Actor*)actorRef;
+
+        if ((Anchor::GetSyncedActorConfig(actor->id) != nullptr || actor->category == ACTORCAT_ENEMY ||
+             actor->category == ACTORCAT_BOSS) &&
+            ObjectExtension::GetInstance().Get<AnchorActorSyncData>(actor) == nullptr) {
+            ObjectExtension::GetInstance().Set<AnchorActorSyncData>(
+                actor,
+                AnchorActorSyncData{ actor->home.pos, actor->home.pos, actor->home.rot, 0, actor->params,
+                                     gMapLoading == 0, 0, actor->scale, actor->colChkInfo.health, actor->shape.rot });
+        }
+    });
+
     // Runtime-state sync for actors that keep state outside of flags. The position at init
     // time is stored since home.pos mutates as actors like push blocks are moved. Enemies are
     // registered as well so their despawns can be replicated. Enemies also keep updating
@@ -430,22 +471,43 @@ void Anchor::RegisterHooks() {
     COND_HOOK(OnActorInit, isConnected, [&](void* actorRef) {
         Actor* actor = (Actor*)actorRef;
 
-        if (Anchor::GetSyncedActorConfig(actor->id) != nullptr || actor->category == ACTORCAT_ENEMY) {
+        if (Anchor::GetSyncedActorConfig(actor->id) != nullptr || actor->category == ACTORCAT_ENEMY ||
+            actor->category == ACTORCAT_BOSS) {
+            AnchorActorSyncData* existing = ObjectExtension::GetInstance().Get<AnchorActorSyncData>(actor);
+            Vec3f spawnPos = existing != nullptr ? existing->spawnPos : actor->home.pos;
+            s16 spawnParams = existing != nullptr ? existing->spawnParams : actor->params;
+            bool spawnedAtRuntime = existing != nullptr ? existing->spawnedAtRuntime : gMapLoading == 0;
+
             ObjectExtension::GetInstance().Set<AnchorActorSyncData>(
-                actor, AnchorActorSyncData{ actor->home.pos, actor->home.pos, actor->home.rot, 0 });
+                actor, AnchorActorSyncData{ spawnPos, actor->home.pos, actor->home.rot, 0, spawnParams,
+                                            spawnedAtRuntime, 0, actor->scale, actor->colChkInfo.health, actor->shape.rot });
         }
 
-        if (actor->category == ACTORCAT_ENEMY) {
+        if (actor->category == ACTORCAT_ENEMY || actor->category == ACTORCAT_BOSS) {
             actor->flags |= ACTOR_FLAG_UPDATE_CULLING_DISABLED;
         }
+    });
+
+    COND_HOOK(OnActorHit, isConnected, [&](void* hitEventRef) {
+        CollisionCheckHitEvent* hitEvent = (CollisionCheckHitEvent*)hitEventRef;
+        Actor* victim = hitEvent->actor;
+
+        // Only player-caused hits are replicated. Enemy/environment collision results are
+        // already produced by each local simulation, while remote dummy players do not have
+        // real sword/projectile AT colliders on this client.
+        if (!Anchor::UsesActorSyncAuthority(victim) || !IsLocalPlayerAttack(hitEvent->attacker)) {
+            return;
+        }
+
+        Anchor::Instance->SendPacket_ActorHit(hitEvent);
     });
 
     COND_HOOK(OnActorUpdate, isConnected, [&](void* actorRef) {
         Actor* actor = (Actor*)actorRef;
         const AnchorSyncedActorConfig* config = Anchor::GetSyncedActorConfig(actor->id);
-        bool isEnemy = actor->category == ACTORCAT_ENEMY;
+        bool usesAuthority = Anchor::UsesActorSyncAuthority(actor);
 
-        if ((config == nullptr || !config->broadcastPos) && !isEnemy) {
+        if ((config == nullptr || !config->broadcastPos) && !usesAuthority) {
             return;
         }
 
@@ -455,37 +517,76 @@ void Anchor::RegisterHooks() {
             return;
         }
 
-        // Enemy authority: only the room's broadcaster simulates positions for real and
-        // streams them. Other clients keep their local update running (so animations,
-        // colliders and interactions with the local player stay alive) but pin pos/rot
-        // to the stream so the local simulation can't displace the actor. If the stream
-        // goes stale (broadcaster left or its sim is paused) the local sim takes over,
-        // which also makes handoff seamless when this client becomes the broadcaster
-        if (isEnemy && !Anchor::Instance->IsActorSyncBroadcaster(actor->room)) {
+        bool hasRuntimeState = Anchor::HasActorRuntimeState(actor);
+        u32 runtimeState = hasRuntimeState ? Anchor::GetActorRuntimeState(actor) : 0;
+        bool runtimeStateChanged = runtimeState != 0 && runtimeState != sync->lastBroadcastActorState;
+        bool healthChanged = Anchor::SyncsActorCombatState(actor) &&
+                             actor->colChkInfo.health != sync->lastBroadcastHealth;
+        bool combatRuntimeStateChanged =
+            runtimeStateChanged && Anchor::IsCombatActorRuntimeState(actor, runtimeState);
+        bool combatStateChanged = healthChanged || combatRuntimeStateChanged;
+
+        auto broadcastState = [&]() {
+            Anchor::Instance->SendPacket_ActorState(actor, sync->spawnPos);
+            sync->lastBroadcastActorState = runtimeState;
+            sync->lastBroadcastHealth = actor->colChkInfo.health;
+            sync->lastBroadcastScale = actor->scale;
+            sync->lastBroadcastShapeRot = actor->shape.rot;
+        };
+
+        // Authority-synced transforms belong to the room broadcaster, but combat state
+        // may originate on any client because only that client can test its own sword
+        // and item colliders. Pin the transform first, then propagate local hit state.
+        if (usesAuthority && !Anchor::Instance->IsActorSyncBroadcaster(actor->room)) {
             if ((gPlayState->gameplayFrames - sync->remoteUpdateFrame) < 90u) {
                 actor->world.pos = sync->lastBroadcastPos;
                 actor->world.rot = sync->lastBroadcastRot;
-                actor->shape.rot = sync->lastBroadcastRot;
+                actor->shape.rot = sync->lastBroadcastShapeRot;
+            }
+            if (combatStateChanged) {
+                broadcastState();
             }
             return;
         }
 
-        // Don't echo back positions that were applied by a remote ACTOR_STATE packet
+        // Don't echo back positions that were applied by a remote ACTOR_STATE packet.
+        // Combat/runtime changes are exempt because their cache is updated when the
+        // packet is applied, so a real local hit never looks like an echo.
         bool remoteOwned = (gPlayState->gameplayFrames - sync->remoteUpdateFrame) < 30u;
+        bool posRotChanged = Math_Vec3f_DistXYZ(&actor->world.pos, &sync->lastBroadcastPos) > 0.01f ||
+                             actor->world.rot.x != sync->lastBroadcastRot.x ||
+                             actor->world.rot.y != sync->lastBroadcastRot.y ||
+                             actor->world.rot.z != sync->lastBroadcastRot.z ||
+                             actor->shape.rot.x != sync->lastBroadcastShapeRot.x ||
+                             actor->shape.rot.y != sync->lastBroadcastShapeRot.y ||
+                             actor->shape.rot.z != sync->lastBroadcastShapeRot.z;
 
-        if (Math_Vec3f_DistXYZ(&actor->world.pos, &sync->lastBroadcastPos) > 0.01f ||
-            actor->world.rot.x != sync->lastBroadcastRot.x || actor->world.rot.y != sync->lastBroadcastRot.y ||
-            actor->world.rot.z != sync->lastBroadcastRot.z) {
-            if (!remoteOwned) {
-                Anchor::Instance->SendPacket_ActorState(actor, sync->spawnPos);
+        bool stateChanged = runtimeStateChanged || healthChanged;
+        if (posRotChanged || stateChanged) {
+            if (!remoteOwned || stateChanged) {
+                broadcastState();
             }
             sync->lastBroadcastPos = actor->world.pos;
             sync->lastBroadcastRot = actor->world.rot;
-        } else if (!remoteOwned && gPlayState->gameplayFrames % (isEnemy ? 30u : 60u) == 0u &&
-                   (isEnemy || Math_Vec3f_DistXYZ(&actor->world.pos, &sync->spawnPos) > 0.01f)) {
-            // Periodic re-broadcast: keeps receivers' enemies pinned even while idle, and
-            // lets clients that reload the room converge back
-            Anchor::Instance->SendPacket_ActorState(actor, sync->spawnPos);
+            sync->lastBroadcastScale = actor->scale;
+            sync->lastBroadcastShapeRot = actor->shape.rot;
+        } else if (!remoteOwned &&
+                   gPlayState->gameplayFrames %
+                           (usesAuthority ? (Anchor::SyncsActorCombatState(actor) ? 15u : 30u)
+                                          : (hasRuntimeState ? 120u : 60u)) ==
+                       0u) {
+            bool displaced = Math_Vec3f_DistXYZ(&actor->world.pos, &sync->spawnPos) > 0.01f;
+            // Runtime-state actors use the room broadcaster for low-rate convergence heartbeats.
+            // Intact grass is the default state; carried grass is already streamed continuously by its carrier.
+            bool shouldHeartbeat = usesAuthority || (!hasRuntimeState && displaced) ||
+                                   (hasRuntimeState && Anchor::Instance->IsActorSyncBroadcaster(actor->room) &&
+                                    Anchor::ShouldRebroadcastActorRuntimeState(actor));
+
+            if (shouldHeartbeat) {
+                // Periodic re-broadcast: keeps receivers' authority-synced actors pinned even while idle, and
+                // lets clients that reload the room converge back
+                broadcastState();
+            }
         }
     });
 
@@ -500,6 +601,17 @@ void Anchor::RegisterHooks() {
         }
 
         AnchorActorSyncData* sync = ObjectExtension::GetInstance().Get<AnchorActorSyncData>(actor);
+
+        if (sync != nullptr) {
+            sync->spawnedAtRuntime = gMapLoading == 0;
+        } else {
+            ObjectExtension::GetInstance().Set<AnchorActorSyncData>(
+                actor,
+                AnchorActorSyncData{ actor->home.pos, actor->home.pos, actor->home.rot, 0, actor->params,
+                                     gMapLoading == 0, 0, actor->scale, actor->colChkInfo.health, actor->shape.rot });
+            sync = ObjectExtension::GetInstance().Get<AnchorActorSyncData>(actor);
+        }
+
         Anchor::Instance->SendPacket_ActorState(actor, sync != nullptr ? sync->spawnPos : actor->home.pos);
     });
 

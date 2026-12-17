@@ -176,6 +176,10 @@ void GameInteractor_ExecuteOnActorKill(void* actor) {
     GameInteractor::Instance->ExecuteHooksForFilter<GameInteractor::OnActorKill>(actor);
 }
 
+void GameInteractor_ExecuteOnActorHit(void* hitEvent) {
+    GameInteractor::Instance->ExecuteHooks<GameInteractor::OnActorHit>(hitEvent);
+}
+
 bool GameInteractor_ShouldActorDestroy(void* actor) {
     bool result = true;
     GameInteractor::Instance->ExecuteHooks<GameInteractor::ShouldActorDestroy>(actor, &result);

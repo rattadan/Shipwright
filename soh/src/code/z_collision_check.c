@@ -2,6 +2,7 @@
 #include "vt.h"
 #include "overlays/effects/ovl_Effect_Ss_HitMark/z_eff_ss_hitmark.h"
 #include "soh/Enhancements/game-interactor/GameInteractor.h"
+#include "soh/Enhancements/game-interactor/GameInteractor_Hooks.h"
 #include <assert.h>
 #include <libultraship/bridge/consolevariablebridge.h>
 
@@ -1711,6 +1712,72 @@ void CollisionCheck_HitEffects(PlayState* play, Collider* at, ColliderInfo* atIn
     }
 }
 
+static void CollisionCheck_CalculateHitDamage(Collider* ac, ColliderInfo* acInfo, f32* damageOut,
+                                              u8* damageEffectOut) {
+    DamageTable* tbl = ac->actor->colChkInfo.damageTable;
+    f32 damage;
+
+    *damageEffectOut = ac->actor->colChkInfo.damageEffect;
+
+    if (tbl == NULL) {
+        damage = (f32)acInfo->acHitInfo->toucher.damage - acInfo->bumper.defense;
+        if (damage < 0) {
+            damage = 0;
+        }
+    } else {
+        s32 i;
+        u32 flags = acInfo->acHitInfo->toucher.dmgFlags;
+
+        for (i = 0; i < 0x20; i++, flags >>= 1) {
+            if (flags == 1) {
+                break;
+            }
+        }
+
+        damage = tbl->table[i] & 0xF;
+        *damageEffectOut = tbl->table[i] >> 4 & 0xF;
+    }
+
+    *damageOut = damage;
+}
+
+static void CollisionCheck_ExecuteHitHook(PlayState* play, Collider* ac, ColliderInfo* acInfo) {
+    CollisionCheckHitEvent hitEvent = { 0 };
+    f32 damage = 0.0f;
+    u8 damageEffect = 0;
+    bool canApplyDamage;
+
+    if (ac->actor == NULL || acInfo->acHitInfo == NULL) {
+        return;
+    }
+
+    canApplyDamage = !(ac->acFlags & AC_NO_DAMAGE) && !(acInfo->bumperFlags & BUMP_NO_DAMAGE);
+
+    if (canApplyDamage) {
+        CollisionCheck_CalculateHitDamage(ac, acInfo, &damage, &damageEffect);
+    } else {
+        damageEffect = ac->actor->colChkInfo.damageEffect;
+    }
+
+    hitEvent.actor = ac->actor;
+    hitEvent.attacker = ac->ac;
+    hitEvent.collider = ac;
+    hitEvent.colliderInfo = acInfo;
+    hitEvent.damage = (!canApplyDamage || (ac->acFlags & AC_HARD)) ? 0 : (u8)damage;
+    hitEvent.damageEffect = damageEffect;
+    hitEvent.toucherEffect = acInfo->acHitInfo->toucher.effect;
+    hitEvent.toucherDamage = acInfo->acHitInfo->toucher.damage;
+    hitEvent.toucherDmgFlags = acInfo->acHitInfo->toucher.dmgFlags;
+    hitEvent.hitPos = acInfo->bumper.hitPos;
+
+    if (CVarGetInteger(CVAR_ENHANCEMENT("IvanCoopModeEnabled"), 0)) {
+        u32 multipliedDamage = hitEvent.damage * GET_PLAYER(play)->ivanDamageMultiplier;
+        hitEvent.damage = CLAMP_MAX(multipliedDamage, 255);
+    }
+
+    GameInteractor_ExecuteOnActorHit(&hitEvent);
+}
+
 /**
  * Sets the flags to indicate an attack bounced off an AC_HARD collider.
  */
@@ -1755,6 +1822,7 @@ s32 CollisionCheck_SetATvsAC(PlayState* play, Collider* at, ColliderInfo* atInfo
         CollisionCheck_HitEffects(play, at, atInfo, ac, acInfo, hitPos);
         atInfo->toucherFlags |= TOUCH_DREW_HITMARK;
     }
+    CollisionCheck_ExecuteHitHook(play, ac, acInfo);
     return 1;
 }
 

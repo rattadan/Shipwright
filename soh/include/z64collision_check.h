@@ -90,6 +90,21 @@ typedef struct ColliderInfo {
     /* 0x24 */ struct ColliderInfo* acHitInfo; // element that hit the AC collider
 } ColliderInfo; // size = 0x28
 
+// Snapshot of an AT-vs-AC hit. The collider and info pointers are embedded in the victim
+// actor for almost all actors, which lets network replication serialize them as offsets.
+typedef struct CollisionCheckHitEvent {
+    struct Actor* actor;
+    struct Actor* attacker;
+    Collider* collider;
+    ColliderInfo* colliderInfo;
+    u8 damage;
+    u8 damageEffect;
+    u8 toucherEffect;
+    u8 toucherDamage;
+    u32 toucherDmgFlags;
+    Vec3s hitPos;
+} CollisionCheckHitEvent;
+
 typedef struct {
     /* 0x00 */ u8 elemType; // Affects sfx reaction when attacked by Link and hookability. Full purpose unknown.
     /* 0x04 */ ColliderTouch toucher; // Damage properties when acting as an AT collider
